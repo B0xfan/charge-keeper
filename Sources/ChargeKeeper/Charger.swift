@@ -11,6 +11,7 @@ import Foundation
 import IOKit
 import IOKit.pwr_mgt
 import AppKit
+import Security
 
 let macFloor = 80   // the lowest level the Mac's own limit accepts
 let cutBand = 5     // power back on this many points under the limit: the same gap macOS itself leaves above 80
@@ -130,7 +131,7 @@ final class NoSwitch: ChargerSwitch { func read() -> UInt8? { nil }; func write(
 
 // The marker goes down (and to disk, with its folder entry) before the switch, so a crash at any later point is undone at the next start.
 func writeMarker(_ path: String) -> Bool {
-    let f = open(path, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0o600)
+    let f = open(path, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0o600)
     guard f >= 0 else { return false }
     let d = open((path as NSString).deletingLastPathComponent, O_RDONLY | O_CLOEXEC)  // the folder entry too, or a crash can lose the file
     let synced = fsync(f) == 0 && d >= 0 && fsync(d) == 0
@@ -152,6 +153,7 @@ final class ChargerGuard {
     private var markerExists: Bool { access(marker, F_OK) == 0 }
 
     func command(_ c: UInt8, fd: Int32, now: TimeInterval) -> UInt8 {
+        if ownCut && owner >= 0 && fd != owner { return replyBusy }  // our cut belongs to the connection that made it: no other may change it
         guard c == cmdCut || c == cmdDeep else { return !restore() ? replyErr : sw.read() == powerOff ? replyBusy : replyOn }
         owner = fd; renewed = now; deep = c == cmdDeep
         if !ownCut && markerExists { ownCut = true }  // a power-on still owed: the cut is ours, so it is simply kept
@@ -274,10 +276,14 @@ private func noSigpipeCloexec(_ fd: Int32) {
 // Listens on `path`; only `uid` (the user) and root may talk to it. One serial queue owns the guard.
 final class HelperServer {
     let g: ChargerGuard, q: DispatchQueue, uid: uid_t, extras: Extras, limits: LimitGuard?
+    let isApp: (Int32) -> Bool  // is this connection Charge Keeper itself (only it may ask for the deep floor)
+    static let maxConns = 8      // the app keeps up to three open (charger, light, limit); the cap stops a flood of connections from using up the helper's files
     private var listener: DispatchSourceRead?
     private var conns: [Int32: DispatchSourceRead] = [:]  // queue only
-    init(_ g: ChargerGuard, queue: DispatchQueue, uid: uid_t, extras: Extras = Extras(led: nil, lowPower: { _ in false }), limits: LimitGuard? = nil) {
-        self.g = g; q = queue; self.uid = uid; self.extras = extras; self.limits = limits
+    private var apps: Set<Int32> = []                      // queue only
+    init(_ g: ChargerGuard, queue: DispatchQueue, uid: uid_t, extras: Extras = Extras(led: nil, lowPower: { _ in false }), limits: LimitGuard? = nil,
+         isApp: @escaping (Int32) -> Bool = { _ in true }) {
+        self.g = g; q = queue; self.uid = uid; self.extras = extras; self.limits = limits; self.isApp = isApp
     }
 
     func start(path: String) -> Bool {
@@ -299,24 +305,41 @@ final class HelperServer {
         let c = Darwin.accept(s, nil, nil)
         guard c >= 0 else { return }
         var pu: uid_t = 0, pg: gid_t = 0
-        guard getpeereid(c, &pu, &pg) == 0, pu == uid || pu == 0 else { close(c); return }
+        guard conns.count < Self.maxConns, getpeereid(c, &pu, &pg) == 0, pu == uid || pu == 0 else { close(c); return }
         noSigpipeCloexec(c)
+        _ = fcntl(c, F_SETFL, fcntl(c, F_GETFL) | O_NONBLOCK)  // a peer that never reads its replies must not stall the queue that owns power-on
+        if isApp(c) { apps.insert(c) }
         let src = DispatchSource.makeReadSource(fileDescriptor: c, queue: q)
         src.setEventHandler { [weak self] in
             guard let self else { return }
             var buf = [UInt8](repeating: 0, count: 16)
             let n = read(c, &buf, buf.count)
+            if n < 0 && (errno == EAGAIN || errno == EINTR) { return }
             guard n > 0 else { self.conns[c]?.cancel(); return }  // closed: the app quit, crashed or was killed
             for b in buf[0..<n] {
                 let now = ProcessInfo.processInfo.systemUptime
-                var r = self.extras.command(b, fd: c) ?? self.limits?.command(b, fd: c, now: now) ?? self.g.command(b, fd: c, now: now)
-                _ = write(c, &r, 1)
+                // The 10% floor only for the app itself: anyone else is refused, openly, and the 40 floor stays.
+                var r = b == cmdDeep && !self.apps.contains(c) ? replyErr
+                    : self.extras.command(b, fd: c) ?? self.limits?.command(b, fd: c, now: now) ?? self.g.command(b, fd: c, now: now)
+                guard write(c, &r, 1) == 1 else { self.conns[c]?.cancel(); return }  // reply buffer full: the peer is not reading
             }
         }
-        src.setCancelHandler { [weak self] in self?.g.closed(c); self?.extras.closed(c); self?.limits?.closed(c); self?.conns[c] = nil; close(c) }  // before close(): the fd number may be reused once closed
+        src.setCancelHandler { [weak self] in self?.g.closed(c); self?.extras.closed(c); self?.limits?.closed(c); self?.conns[c] = nil; self?.apps.remove(c); close(c) }  // before close(): the fd number may be reused once closed
         conns[c] = src
         src.resume()
     }
+}
+
+// The peer is Charge Keeper as John signs it (Developer ID, his team), checked by the kernel's token for the connection, not by path.
+let appRequirement = "anchor apple generic and identifier \"com.johnhesch.keeper\" and certificate leaf[subject.OU] = LJZ32VB25F"
+func peerIsApp(_ fd: Int32) -> Bool {
+    var token = audit_token_t(), n = socklen_t(MemoryLayout<audit_token_t>.size)
+    guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &n) == 0 else { return false }
+    var code: SecCode?, req: SecRequirement?
+    let attrs = [kSecGuestAttributeAudit: Data(bytes: &token, count: Int(n))] as CFDictionary
+    guard SecCodeCopyGuestWithAttributes(nil, attrs, [], &code) == errSecSuccess, let code,
+          SecRequirementCreateWithString(appRequirement as CFString, [], &req) == errSecSuccess, let req else { return false }
+    return SecCodeCheckValidity(code, [], req) == errSecSuccess
 }
 
 // When the helper's queue last ran its timer; read by the dead-man thread.
@@ -340,8 +363,8 @@ final class FileSwitch: ChargerSwitch {
 
 // --helper <uid>: the real thing (root, SMC). --helper-fake <folder>: same process, but the switch, socket and marker live in <folder>.
 func runHelper(_ args: [String]) -> Never {
-    let fake = args[1] == "--helper-fake"
     guard args.count == 3 else { exit(2) }
+    let fake = args[1] == "--helper-fake"
     let sw: ChargerSwitch, sock: String, marker: String, uid: uid_t, extras: Extras, bclm: ChargerSwitch?, limitMarker: String
     if fake {
         let dir = args[2]
@@ -359,7 +382,7 @@ func runHelper(_ args: [String]) -> Never {
     let q = DispatchQueue(label: "keeper.helper")
     let g = q.sync { ChargerGuard(sw, marker: marker) }
     let limits = q.sync { LimitGuard(bclm, marker: limitMarker) }
-    let server = HelperServer(g, queue: q, uid: uid, extras: extras, limits: limits)
+    let server = HelperServer(g, queue: q, uid: uid, extras: extras, limits: limits, isApp: fake ? { _ in true } : peerIsApp)
     guard q.sync(execute: { server.start(path: sock) }) else { exit(1) }
 
     // Before sleep: power back on (nothing watches while the Mac sleeps). Without this hook it must not run at all.

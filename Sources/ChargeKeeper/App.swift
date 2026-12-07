@@ -57,11 +57,12 @@ final class StatusController: NSObject, NSApplicationDelegate, NSPopoverDelegate
     // chargekeeper:// links (Info.plist), for scripts or a bookmark. Each one asks first, so unattended automations use
     // the Shortcuts actions (Intents.swift), which do not ask.
     private var asking = false
+    private var quietUntil = Date.distantPast  // after a Cancel, links are ignored for a short while
     func application(_ application: NSApplication, open urls: [URL]) {
-        // One box at a time, for the first link only: a page that fires links in a loop cannot stack boxes.
-        guard !asking, let u = urls.first(where: { linkAction($0) != nil }), let a = linkAction(u) else { return }
+        // One box at a time, for the first link only: a page that fires links in a loop cannot stack boxes, nor reopen one right after Cancel.
+        guard !asking, Date() >= quietUntil, let u = urls.first(where: { linkAction($0) != nil }), let a = linkAction(u) else { return }
         asking = true; defer { asking = false }
-        if askLink(a, u) { keeper.open(a) }
+        if askLink(a, u) { keeper.open(a) } else { quietUntil = Date() + 10 }
     }
     private func askLink(_ a: LinkAction, _ u: URL) -> Bool {
         let alert = NSAlert()

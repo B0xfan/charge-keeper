@@ -6,6 +6,7 @@
 //   --helper <uid>      the charger helper, run as root by launchd (see Charger.swift); --helper-fake <folder> runs it without root on a file
 import Foundation
 import AppKit
+import Security
 
 private func s0(charging: Bool, level: Int, plugged: Bool = true) -> Snapshot { Snapshot(level: level, plugged: plugged, charging: charging, limit: 80, mode: .holding) }
 
@@ -99,6 +100,31 @@ func helperSelftest(_ expect: (Bool, String) -> Void) {
     expect(dsw.v == powerOn, "deep cut: power on at its own floor")
     _ = dg.command(cmdDeep, fd: 7, now: 3); _ = dg.command(cmdCut, fd: 7, now: 4); dg.tick(now: 5, level: 30)
     expect(dsw.v == powerOn, "a normal cut after a deep one has the normal floor again")
+    // Hardening (2026-12-07): only the connection that made a cut may change it; only the app itself gets the deep floor; a connection cap.
+    let osw = FakeSwitch()
+    let og = ChargerGuard(osw, marker: dir + "/cut7")
+    _ = og.command(cmdCut, fd: 7, now: 0)
+    expect(og.command(cmdOn, fd: 9, now: 1) == replyBusy && og.command(cmdDeep, fd: 9, now: 1) == replyBusy && osw.v == powerOff, "another connection cannot change our cut")
+    og.tick(now: 2, level: 30)
+    expect(osw.v == powerOn, "nor give it the deep floor")
+    expect(og.command(cmdCut, fd: 9, now: 3) == replyCut, "once our cut is given back, another connection may cut")
+    let tsw = FakeSwitch()
+    let tg = q.sync { ChargerGuard(tsw, marker: dir + "/cut8") }
+    var seen: Bool? = nil
+    let tsrv = HelperServer(tg, queue: q, uid: getuid(), isApp: { seen = peerIsApp($0); return false })
+    expect(q.sync(execute: { tsrv.start(path: dir + "/t.sock") }), "socket with the app check starts")
+    let tc = ChargerClient(path: dir + "/t.sock")
+    expect(tc.send(byte: cmdDeep) == replyErr && q.sync { tsw.v } == powerOn, "socket: a deep cut from a program that is not the app is refused")
+    var me: SecCode?, req: SecRequirement?
+    let signedApp = SecCodeCopySelf([], &me) == errSecSuccess && SecRequirementCreateWithString(appRequirement as CFString, [], &req) == errSecSuccess
+        && SecCodeCheckValidity(me!, [], req!) == errSecSuccess
+    expect(q.sync { seen } == signedApp, "socket: the app check knows this program (\(signedApp ? "the signed app" : "not the signed app"))")
+    tc.disconnect()
+    let many = (0..<HelperServer.maxConns).map { _ in ChargerClient(path: dir + "/t.sock") }
+    expect(many.allSatisfy { $0.send(byte: cmdOn) != nil } && ChargerClient(path: dir + "/t.sock").send(byte: cmdOn) == nil, "socket: connections past the cap are refused")
+    many.forEach { $0.disconnect() }; usleep(300_000)
+    expect(ChargerClient(path: dir + "/t.sock").send(byte: cmdOn) != nil, "socket: closed connections free their places")
+    withExtendedLifetime(tsrv) {}
     let led = FakeSwitch(); var lp: Bool? = nil
     let ex = Extras(led: led, lowPower: { lp = $0; return true })
     expect(ex.command(cmdLowOn, fd: 7) == replyDone && lp == true && ex.command(cmdLowOff, fd: 7) == replyDone && lp == false, "low power on and off")
